@@ -1,0 +1,112 @@
+version: '3.8'
+
+
+services:
+  # Database
+  db-service:
+    image: postgres:13
+    environment:
+      POSTGRES_USER: admin
+      POSTGRES_PASSWORD: dbpassword
+      POSTGRES_DB: library_db
+    ports:
+      - "5432:5432"
+    volumes:
+      - db-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U admin -d library_db"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  # Redis for distributed rate limiting
+  redis:
+    image: redis:7-alpine
+    command: redis-server --appendonly yes
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis-data:/data
+
+  # Keycloak Auth
+  auth-service:
+    image: quay.io/keycloak/keycloak:20.0
+    command: start-dev
+    environment:
+      KEYCLOAK_ADMIN: admin
+      KEYCLOAK_ADMIN_PASSWORD: admin
+      KC_HTTP_RELATIVE_PATH: /auth
+    ports:
+      - "8080:8080"
+
+  # User Service
+  user-service:
+    build: ./user-service
+    environment:
+      DB_USER: admin
+      DB_PASSWORD: dbpassword
+      DB_HOST: db-service
+      DB_PORT: 5432
+      DB_NAME: library_db
+    ports:
+      - "5002:5000"
+    depends_on:
+      db-service:
+        condition: service_healthy
+
+  # Rate Limiter Service (ADVANCED FEATURE #1)
+  rate-limiter-service:
+    build: ./rate-limiter-service
+    environment:
+      REDIS_HOST: redis
+      REDIS_PORT: 6379
+      RATE_LIMIT_COUNT: 20
+      RATE_LIMIT_WINDOW: 60
+    ports:
+      - "5003:5000"
+    depends_on:
+      - redis
+
+  # Notification Service (ADVANCED FEATURE #2)
+  notification-service:
+    build: ./notification-service
+    environment:
+      DATABASE_URL: postgresql://admin:dbpassword@db-service:5432/library_db
+    ports:
+      - "5001:5000"
+    depends_on:
+      db-service:
+        condition: service_healthy
+
+  # Book Service
+  book-service:
+    build: ./book-service
+    environment:
+      DB_USER: admin
+      DB_PASSWORD: dbpassword
+      DB_HOST: db-service
+      DB_PORT: 5432
+      DB_NAME: library_db
+      RATE_LIMITER_URL: http://rate-limiter-service:5000
+      NOTIFICATION_URL: http://notification-service:5000
+    ports:
+      - "5000:5000"
+    depends_on:
+      db-service:
+        condition: service_healthy
+      rate-limiter-service:
+        condition: service_started
+      notification-service:
+        condition: service_started
+
+  # Frontend
+  frontend:
+    build: ./frontend
+    ports:
+      - "3000:80"
+    depends_on:
+      - book-service
+
+volumes:
+  db-data:
+  redis-data:

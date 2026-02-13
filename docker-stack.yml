@@ -1,0 +1,169 @@
+version: '3.8'
+
+networks:
+  library-net:
+    driver: overlay
+    attachable: true
+
+volumes:
+  db-data:
+  redis-data:
+
+services:
+  # ============================================
+  # DATABASE SERVICE (PostgreSQL)
+  # ============================================
+  db-service:
+    image: postgres:13
+    environment:
+      POSTGRES_USER: admin
+      POSTGRES_PASSWORD: dbpassword
+      POSTGRES_DB: library_db
+    networks:
+      - library-net
+    volumes:
+      - db-data:/var/lib/postgresql/data
+    deploy:
+      replicas: 1
+      restart_policy:
+        condition: on-failure
+      placement:
+        constraints:
+          - node.role == manager
+
+  # ============================================
+  # REDIS (For Distributed Rate Limiting)
+  # ============================================
+  redis:
+    image: redis:7-alpine
+    command: redis-server --appendonly yes
+    networks:
+      - library-net
+    volumes:
+      - redis-data:/data
+    deploy:
+      replicas: 1
+      restart_policy:
+        condition: on-failure
+
+  # ============================================
+  # AUTH SERVICE (Keycloak SSO)
+  # ============================================
+  auth-service:
+    image: quay.io/keycloak/keycloak:20.0
+    command: start-dev --import-realm
+    environment:
+      KEYCLOAK_ADMIN: admin
+      KEYCLOAK_ADMIN_PASSWORD: admin
+      KC_HTTP_RELATIVE_PATH: /auth
+      # Database connection
+      KC_DB: postgres
+      KC_DB_URL: jdbc:postgresql://db-service:5432/library_db
+      KC_DB_USERNAME: admin
+      KC_DB_PASSWORD: dbpassword
+    networks:
+      - library-net
+    ports:
+      - "8080:8080"
+    # Note: In a real distributed swarm, volume mounts (.) might fail if moved to another node.
+    # For this project (single node swarm), this is fine.
+    volumes:
+      - ./user-service/realm-export.json:/opt/keycloak/data/import/realm.json
+    deploy:
+      replicas: 1
+      restart_policy:
+        condition: on-failure
+      resources:
+        limits:
+          memory: 1024M
+
+  # ============================================
+  # USER SERVICE
+  # ============================================
+  user-service:
+    image: library-user-service:latest
+    environment:
+      DB_USER: admin
+      DB_PASSWORD: dbpassword
+      DB_HOST: db-service
+      DB_PORT: 5432
+      DB_NAME: library_db
+    networks:
+      - library-net
+    ports:
+      - "5002:5000"
+    deploy:
+      replicas: 1
+      restart_policy:
+        condition: on-failure
+
+  # ============================================
+  # RATE LIMITER SERVICE (Replicated)
+  # ============================================
+  rate-limiter-service:
+    image: library-rate-limiter-service:latest
+    environment:
+      REDIS_HOST: redis
+      REDIS_PORT: 6379
+      RATE_LIMIT_COUNT: 20
+      RATE_LIMIT_WINDOW: 60
+    networks:
+      - library-net
+    ports:
+      - "5003:5000"
+    deploy:
+      replicas: 2  # Scalability Requirement Met
+      restart_policy:
+        condition: on-failure
+
+  # ============================================
+  # NOTIFICATION SERVICE (Replicated)
+  # ============================================
+  notification-service:
+    image: library-notification-service:latest
+    environment:
+      DATABASE_URL: postgresql://admin:dbpassword@db-service:5432/library_db
+    networks:
+      - library-net
+    ports:
+      - "5001:5000"
+    deploy:
+      replicas: 2  # Scalability Requirement Met
+      restart_policy:
+        condition: on-failure
+
+  # ============================================
+  # BOOK SERVICE (Core)
+  # ============================================
+  book-service:
+    image: library-book-service:latest
+    environment:
+      DB_USER: admin
+      DB_PASSWORD: dbpassword
+      DB_HOST: db-service
+      DB_PORT: 5432
+      DB_NAME: library_db
+      RATE_LIMITER_URL: http://rate-limiter-service:5000
+      NOTIFICATION_URL: http://notification-service:5000
+    networks:
+      - library-net
+    ports:
+      - "5000:5000"
+    deploy:
+      replicas: 1
+      restart_policy:
+        condition: on-failure
+
+  # ============================================
+  # FRONTEND
+  # ============================================
+  frontend:
+    image: library-frontend:latest
+    networks:
+      - library-net
+    ports:
+      - "3000:80"
+    deploy:
+      replicas: 1
+      restart_policy:
+        condition: on-failure
